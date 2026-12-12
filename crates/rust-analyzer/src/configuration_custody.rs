@@ -48,7 +48,7 @@ enum InputKind {
 enum FileState {
     Missing,
     Presence { canonical: AbsPathBuf },
-    File { canonical: AbsPathBuf, digest: [u8; 32] },
+    File { canonical: AbsPathBuf, digest: [u8; 32], links: Vec<(AbsPathBuf, String)> },
     Directory { canonical: AbsPathBuf, digest: [u8; 32] },
 }
 
@@ -127,7 +127,15 @@ impl ConfigurationWitness {
             .filter(|((_, kind), state)| {
                 *kind == InputKind::File && !matches!(state, FileState::Directory { .. })
             })
-            .map(|((path, _), _)| path.as_path())
+            .flat_map(|((path, _), state)| {
+                let (links, file) = match state {
+                    FileState::File { canonical, links, .. } if !links.is_empty() => {
+                        (links.as_slice(), canonical)
+                    }
+                    _ => (&[][..], path),
+                };
+                links.iter().map(|(link, _)| link.as_path()).chain([file.as_path()])
+            })
     }
 
     pub(crate) fn hash_identity(&self, state: &mut impl Hasher) {
@@ -500,7 +508,7 @@ fn capture(
         for (path, kind) in pending {
             let key = (path.clone(), kind);
             done.insert(key.clone());
-            let metadata = match fs::symlink_metadata(&path) {
+            let mut metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     entries.insert(key, FileState::Missing);
@@ -508,10 +516,39 @@ fn capture(
                 }
                 Err(error) => return Err(error).context("reading configuration metadata"),
             };
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "symlinked configuration input is unsupported: {path}; use the corresponding regular file or directory at this path and reload the workspace"
-            );
+            let mut links = Vec::new();
+            if metadata.is_symlink() {
+                ensure!(
+                    kind == InputKind::File,
+                    "symlinked Cargo discovery input is unsupported: {path}"
+                );
+                // Keep the logical path for Cargo's relative configuration semantics.
+                // Resolve each hop as the OS does: folding '..' before following a
+                // symlinked directory can observe a different file.
+                let mut link = path.clone();
+                while metadata.is_symlink() {
+                    ensure!(
+                        links.len() < MAX_DEPTH,
+                        "configuration symlink chain too deep: {path}"
+                    );
+                    let text = fs::read_link(&link)?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("non-UTF8 configuration symlink: {link}"))?;
+                    total_bytes += text.len() as u64;
+                    ensure!(
+                        total_bytes <= MAX_TOTAL_BYTES,
+                        "configuration witness byte budget exceeded"
+                    );
+                    let next =
+                        link.parent().context("configuration link has no parent")?.join(&text);
+                    links.push((link, text));
+                    link = next;
+                    metadata = fs::symlink_metadata(&link).with_context(|| {
+                        format!("reading target of configuration symlink {path}")
+                    })?;
+                }
+            }
             let canonical = paths::Utf8PathBuf::from_path_buf(fs::canonicalize(&path)?)
                 .map_err(|_| anyhow::anyhow!("non-UTF8 canonical configuration path"))?;
             let canonical = AbsPathBuf::assert(canonical);
@@ -650,7 +687,7 @@ fn capture(
                 }
                 entries.insert(
                     key,
-                    FileState::File { canonical, digest: Sha256::digest(&bytes).into() },
+                    FileState::File { canonical, digest: Sha256::digest(&bytes).into(), links },
                 );
             }
         }
@@ -722,16 +759,27 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // A refused witness must identify the input, not merely the input kind.
-            let path = root.join(".cargo/config.toml");
-            fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink("../custom.json", &path).unwrap();
-            let error = capture(5, witness.config.clone(), witness.candidates.clone())
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains(path.as_str()), "{error}");
-            assert!(error.contains("regular file"), "{error}");
+            use std::os::unix::fs::symlink;
+
+            // Both the link spelling and the bytes Cargo reads participate in the proof.
+            let link = root.join(".cargo/config.toml");
+            let file = root.join("settings.toml");
+            fs::rename(&link, &file).unwrap();
+            symlink("../settings.toml", &link).unwrap();
+            let linked = capture(5, witness.config.clone(), witness.candidates.clone()).unwrap();
+            for path in [&link, &file] {
+                assert!(linked.file_paths().any(|seen| seen == path.as_path()));
+            }
+            linked.validate().unwrap();
+            fs::remove_file(&link).unwrap();
+            symlink(&file, &link).unwrap();
+            assert!(linked.validate().is_err());
+
+            let linked = capture(6, witness.config.clone(), witness.candidates.clone()).unwrap();
+            fs::write(&file, "[build]\ntarget = 'other.json'\n").unwrap();
+            assert!(linked.validate().is_err());
+            fs::write(&file, "include = 'elsewhere.toml'\n").unwrap();
+            assert!(capture(7, witness.config.clone(), witness.candidates.clone()).is_err());
         }
     }
 
