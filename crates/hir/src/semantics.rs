@@ -2958,6 +2958,10 @@ impl<'db> SemanticsScope<'db> {
         })
     }
 
+    pub fn containing_impl(&self) -> Option<Impl> {
+        self.resolver.impl_def().map(Into::into)
+    }
+
     pub fn expression_store_owner(&self) -> Option<ExpressionStoreOwner> {
         self.resolver.expression_store_owner().map(Into::into)
     }
@@ -3084,7 +3088,7 @@ impl<'db> SemanticsScope<'db> {
     }
 
     pub fn has_same_self_type(&self, other: &SemanticsScope<'_>) -> bool {
-        self.resolver.impl_def() == other.resolver.impl_def()
+        self.containing_impl() == other.containing_impl()
     }
 }
 

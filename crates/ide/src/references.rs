@@ -1151,6 +1151,7 @@ enum Foo {
 
     #[test]
     fn test_self() {
+        cov_mark::check!(skip_unrelated_self);
         check(
             r#"
 struct S$0<T> {
@@ -1163,6 +1164,11 @@ impl<T> S<T> {
             t: Default::default(),
         }
     }
+}
+
+struct Other;
+impl Other {
+    fn new() -> Self { Self }
 }
 "#,
             expect![[r#"

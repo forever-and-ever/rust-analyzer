@@ -1144,6 +1144,15 @@ impl<'a, 'db> FindUsages<'a, 'db> {
             _ => false,
         };
 
+        // Classifying a single Self can infer its entire function. Only the
+        // enclosing impl can supply SelfType; keep full resolution for candidates.
+        if let Some(impl_) = self.sema.scope(name_ref.syntax()).and_then(|s| s.containing_impl())
+            && !ty_eq(impl_.self_ty(self.sema.db))
+        {
+            cov_mark::hit!(skip_unrelated_self);
+            return false;
+        }
+
         match NameRefClass::classify(self.sema, name_ref) {
             Some(NameRefClass::Definition(Definition::SelfType(impl_), _))
                 if ty_eq(impl_.self_ty(self.sema.db)) =>
