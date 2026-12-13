@@ -138,27 +138,24 @@ pub(crate) fn find_all_refs<'db>(
             if config.exclude_tests {
                 included_categories.remove(ReferenceCategory::TEST);
             }
-            let mut usages = def
+            let search = def
                 .usages(sema)
                 .set_scope(config.search_scope.as_ref())
                 .set_included_categories(included_categories)
                 .set_exclude_library_files(exclude_library_refs)
-                .include_self_refs()
-                .all();
-            if literal_search {
+                .include_self_refs();
+            let usages = if literal_search {
+                let mut usages = search.all();
                 retain_adt_literal_usages(&mut usages, def, sema);
-            }
+                usages.into_ranges()
+            } else {
+                search.all_ranges()
+            };
 
             let mut references: IntMap<FileId, Vec<(TextRange, ReferenceCategory)>> = usages
                 .into_iter()
                 .map(|(file_id, refs)| {
-                    (
-                        file_id.file_id(sema.db),
-                        refs.into_iter()
-                            .map(|file_ref| (file_ref.range, file_ref.category))
-                            .unique()
-                            .collect(),
-                    )
+                    (file_id.file_id(sema.db), refs.into_iter().unique().collect())
                 })
                 .collect();
             let declaration = match def {
@@ -1098,17 +1095,32 @@ fn main(s: Foo) {
 
     #[test]
     fn test_find_all_refs_impl_item_name() {
+        cov_mark::check!(parallel_method_refs);
         check(
             r#"
-struct Foo;
+//- /lib.rs
+mod second;
+mod unrelated;
+pub struct Foo;
 impl Foo {
-    fn f$0(&self) {  }
+    pub fn f$0(&self) {}
 }
+fn here(x: Foo) { x.f(); }
+//- /second.rs
+use crate::Foo as Alias;
+macro_rules! call { ($member:ident) => { Alias.$member() }; }
+fn there(x: &Alias) { Alias::f(x); call!(f); }
+//- /unrelated.rs
+struct Other;
+impl Other { fn f(&self) {} }
+fn elsewhere() { Other.f(); }
 "#,
             expect![[r#"
-                f Function FileId(0) 27..43 30..31
+                f Function FileId(0) 58..76 65..66
 
-                (no references)
+                FileId(0) 99..100
+                FileId(1) 116..117
+                FileId(1) 128..129
             "#]],
         );
     }

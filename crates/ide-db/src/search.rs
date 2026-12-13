@@ -16,6 +16,7 @@ use hir::{
 };
 use memchr::memmem::Finder;
 use parser::SyntaxKind;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::Database;
 use syntax::{
@@ -36,6 +37,8 @@ pub struct UsageSearchResult {
     pub references: FxHashMap<EditionedFileId, Vec<FileReference>>,
 }
 
+pub type ReferenceRanges = FxHashMap<EditionedFileId, Vec<(TextRange, ReferenceCategory)>>;
+
 impl UsageSearchResult {
     pub fn is_empty(&self) -> bool {
         self.references.is_empty()
@@ -43,6 +46,14 @@ impl UsageSearchResult {
 
     pub fn len(&self) -> usize {
         self.references.len()
+    }
+
+    pub fn into_ranges(self) -> ReferenceRanges {
+        self.into_iter()
+            .map(|(file, hits)| {
+                (file, hits.into_iter().map(|hit| (hit.range, hit.category)).collect())
+            })
+            .collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (EditionedFileId, &[FileReference])> + '_ {
@@ -511,6 +522,61 @@ impl<'a, 'db> FindUsages<'a, 'db> {
         res
     }
 
+    /// Method calls can require inferring thousands of unrelated bodies. Each
+    /// worker uses the same search on a disjoint scope, projecting out the
+    /// thread-local syntax nodes before returning to the caller.
+    pub fn all_ranges(self) -> ReferenceRanges {
+        let db = self.sema.db;
+        let scope = self.search_scope();
+        let Definition::Function(method) = self.def else {
+            return self.ranges_in(scope);
+        };
+        if self.rename.is_some() || !method.has_self_param(db) {
+            return self.ranges_in(scope);
+        }
+
+        let name = method.name(db);
+        let finder = Finder::new(name.as_str().trim_start_matches('\''));
+        let files: Vec<_> = Self::scope_files(db, &scope, self.exclude_library_files)
+            .filter_map(|(text, file, range)| {
+                Self::match_indices(&text, &finder, range).next().map(|_| (file, range))
+            })
+            .collect();
+        if files.len() < 2 {
+            return self.ranges_in(scope);
+        }
+
+        cov_mark::hit!(parallel_method_refs);
+        let included = self.included_categories;
+        let batches: Vec<_> = files
+            .into_par_iter()
+            .panic_fuse()
+            .map_with(db.clone(), |db, (file, range)| {
+                hir::attach_db_allow_change(db, || {
+                    let sema = Semantics::new(db);
+                    let search = Definition::Function(method)
+                        .usages(&sema)
+                        .set_included_categories(included);
+                    search.ranges_in(SearchScope::file_range(FileRange { file_id: file, range }))
+                })
+            })
+            .collect();
+        let mut ranges = ReferenceRanges::default();
+        for (file, hits) in batches.into_iter().flatten() {
+            ranges.entry(file).or_default().extend(hits);
+        }
+        ranges
+    }
+
+    fn ranges_in(&self, scope: SearchScope) -> ReferenceRanges {
+        let mut ranges = ReferenceRanges::default();
+        self.search_in(scope, &mut |file, hit| {
+            ranges.entry(file).or_default().push((hit.range, hit.category));
+            false
+        });
+        ranges
+    }
+
     fn scope_files<'b>(
         db: &'b RootDatabase,
         scope: &'b SearchScope,
@@ -927,18 +993,26 @@ impl<'a, 'db> FindUsages<'a, 'db> {
     }
 
     pub fn search(&self, sink: &mut dyn FnMut(EditionedFileId, FileReference) -> bool) {
+        self.search_in(self.search_scope(), sink);
+    }
+
+    fn search_scope(&self) -> SearchScope {
+        let sema = self.sema;
+        // FIXME: Is the trait scope needed for trait impl assoc items?
+        let base = as_trait_assoc_def(sema.db, self.def).unwrap_or(self.def).search_scope(sema.db);
+        match &self.scope {
+            None => base,
+            Some(scope) => base.intersection(scope),
+        }
+    }
+
+    fn search_in(
+        &self,
+        search_scope: SearchScope,
+        sink: &mut dyn FnMut(EditionedFileId, FileReference) -> bool,
+    ) {
         let _p = tracing::info_span!("FindUsages:search").entered();
         let sema = self.sema;
-
-        let search_scope = {
-            // FIXME: Is the trait scope needed for trait impl assoc items?
-            let base =
-                as_trait_assoc_def(sema.db, self.def).unwrap_or(self.def).search_scope(sema.db);
-            match &self.scope {
-                None => base,
-                Some(scope) => base.intersection(scope),
-            }
-        };
         if search_scope.entries.is_empty() {
             return;
         }
